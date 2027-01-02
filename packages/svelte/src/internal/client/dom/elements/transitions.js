@@ -4,7 +4,13 @@ import { effect } from '../../reactivity/effects.js';
 import { active_effect, untrack } from '../../runtime.js';
 import { loop } from '../../loop.js';
 import { should_intro } from '../../render.js';
-import { TRANSITION_GLOBAL, TRANSITION_IN, TRANSITION_OUT } from '../../../../constants.js';
+import { svg_parents } from '../../../shared/animate.js';
+import {
+	NAMESPACE_SVG,
+	TRANSITION_GLOBAL,
+	TRANSITION_IN,
+	TRANSITION_OUT
+} from '../../../../constants.js';
 import { BLOCK_EFFECT, REACTION_RAN, EFFECT_TRANSPARENT } from '#client/constants';
 import { queue_micro_task } from '../task.js';
 import { without_reactive_context } from './bindings/shared.js';
@@ -105,6 +111,12 @@ export function animation(element, get_fn, get_params) {
 		element,
 		measure() {
 			from = this.element.getBoundingClientRect();
+			if (this.element.namespaceURI === NAMESPACE_SVG) {
+				// Spread attributes can move a row before its children are measured.
+				var parent = /** @type {SVGGraphicsElement | null} */ (this.element.parentElement);
+				var matrix = parent?.getScreenCTM?.();
+				if (matrix) svg_parents.set(from, matrix);
+			}
 		},
 		apply() {
 			animation?.abort();

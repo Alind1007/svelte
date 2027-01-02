@@ -43,7 +43,7 @@ export default test({
 			to: new DOMRect(40, 0, 10, 10)
 		});
 		assert_ok(offset.css);
-		assert.equal(offset.css(0, 1), 'translate: -10px 0px;');
+		assert.equal(offset.css(0, 1), 'translate: -10px 0px; composite: add;');
 		rect.style.translate = '0px 25px';
 		const positioned = flip(rect, {
 			from: new DOMRect(0, 0, 20, 20),
@@ -105,6 +105,26 @@ export default test({
 		close(rect.getBoundingClientRect().left, start_rect.left);
 		chart.remove();
 
+		// Inverting a child would shift a fill-box ancestor's transform origin.
+		const flipped = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+		flipped.style.cssText = 'transform: scaleY(-1); transform-box: fill-box; transform-origin: center';
+		svg.append(flipped);
+		rect.style.cssText = '';
+		rect.setAttribute('x', '10');
+		const sibling = rect.cloneNode();
+		assert_ok(sibling instanceof SVGElement);
+		flipped.append(rect, sibling);
+		const stationary = sibling.getBoundingClientRect().top;
+		const bounds = rect.getBoundingClientRect();
+		const move = flip(rect, {
+			from: new DOMRect(bounds.left, bounds.top + 50, bounds.width, bounds.height),
+			to: bounds
+		});
+		assert_ok(move.css);
+		rect.style.cssText = move.css(0, 1);
+		close(sibling.getBoundingClientRect().top, stationary);
+		flipped.remove();
+
 		for (let i = 0; i < 2; i++) {
 			const before = item.getBoundingClientRect();
 			button.click();
@@ -127,6 +147,12 @@ export default test({
 			close(start.top, before.top);
 			close(start.width, before.width);
 			close(start.height, before.height);
+
+			// Changing the underlying translate must take effect while FLIP is paused.
+			const graphic = /** @type {SVGGraphicsElement} */ (item);
+			graphic.style.translate = '20px 0px';
+			assert_ok(Math.abs(item.getBoundingClientRect().left - start.left) > 1);
+			graphic.style.translate = '';
 
 			animation.currentTime = duration / 2;
 			const middle = item.getBoundingClientRect();

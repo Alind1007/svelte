@@ -1,4 +1,5 @@
 /** @import { FlipParams, AnimationConfig } from './public.js' */
+import { svg_parents } from '../internal/shared/animate.js';
 import { cubicOut } from '../easing/index.js';
 import { NAMESPACE_SVG } from '../constants.js';
 import { queue_micro_task } from '../internal/client/dom/task.js';
@@ -51,8 +52,7 @@ export function flip(node, { from, to }, params = {}) {
 	// SVG graphics without a CSS layout box still have a screen-space bounding rect.
 	// For translation-only animations, convert the viewport delta into the local
 	// coordinate system instead of dividing by zero-sized client dimensions.
-	/** @type {string[] | undefined} */
-	var translate;
+	var translate = false;
 	/** @type {(() => void) | undefined} */
 	var adjust;
 	var distance;
@@ -64,17 +64,14 @@ export function flip(node, { from, to }, params = {}) {
 		typeof graphics.getScreenCTM === 'function' &&
 		same_extent(from.left, from.right, from.width, to.left, to.right, to.width) &&
 		same_extent(from.top, from.bottom, from.height, to.top, to.bottom, to.height) &&
-		!has_projective_transform(node, style)
+		!has_unstable_transform(node, style)
 	) {
 		// Compose with running transitions and preserve the full precision of SVG
 		// transforms instead of copying a computed matrix into each keyframe.
 		var parent = /** @type {SVGGraphicsElement | null} */ (node.parentElement);
-		var base = style.translate === 'none' ? [] : style.translate.split(' ');
-		var use_translate =
-			typeof parent?.getScreenCTM === 'function' &&
-			base.length <= 2 &&
-			base.every((value) => /^-?[\d.]+(?:px|%)$/.test(value));
-		const matrix = use_translate && parent ? parent.getScreenCTM() : graphics.getScreenCTM();
+		translate = typeof parent?.getScreenCTM === 'function';
+		const matrix = translate && parent ? parent.getScreenCTM() : graphics.getScreenCTM();
+		const before = svg_parents.get(from);
 		if (matrix && matrix.is2D !== false) {
 			var ad = matrix.a * matrix.d;
 			var bc = matrix.b * matrix.c;
@@ -85,7 +82,6 @@ export function flip(node, { from, to }, params = {}) {
 				var svg_dx = (matrix.d * x - matrix.c * y) / det;
 				var svg_dy = (matrix.a * y - matrix.b * x) / det;
 				if (Number.isFinite(svg_dx) && Number.isFinite(svg_dy)) {
-					if (use_translate) translate = base;
 					distance = Math.sqrt(x * x + y * y);
 					dx = svg_dx;
 					dy = svg_dy;
@@ -105,8 +101,11 @@ export function flip(node, { from, to }, params = {}) {
 						for (var ancestor = node.parentElement; ancestor; ancestor = ancestor.parentElement) {
 							var move = moves.get(ancestor);
 							if (move) {
-								dx -= (matrix.d * move.x - matrix.c * move.y) / det;
-								dy -= (matrix.a * move.y - matrix.b * move.x) / det;
+								// Only remove the displacement present in this child's measurement.
+								var mx = before ? before.e - matrix.e : move.x;
+								var my = before ? before.f - matrix.f : move.y;
+								dx -= (matrix.d * mx - matrix.c * my) / det;
+								dy -= (matrix.a * my - matrix.b * mx) / det;
 								break;
 							}
 						}
@@ -131,9 +130,8 @@ export function flip(node, { from, to }, params = {}) {
 			var x = u * dx;
 			var y = u * dy;
 			if (translate) {
-				var left = translate[0] ? `calc(${translate[0]} + ${x}px)` : `${x}px`;
-				var top = translate[1] ? `calc(${translate[1]} + ${y}px)` : `${y}px`;
-				return `translate: ${left} ${top};`;
+				// Add the offset to the live translate, including changes during the animation.
+				return `translate: ${x}px ${y}px; composite: add;`;
 			}
 			var sx = t + u * dsx;
 			var sy = t + u * dsy;
@@ -183,13 +181,22 @@ function same_extent(a_start, a_end, a_size, b_start, b_end, b_size) {
  * @param {Element} node
  * @param {CSSStyleDeclaration} style
  */
-function has_projective_transform(node, style) {
+function has_unstable_transform(node, style) {
 	/** @type {Element | null} */
 	var current = node;
 
 	while (current !== null) {
 		if (style.perspective && style.perspective !== 'none') return true;
 		if (style.transform.startsWith('matrix3d(')) return true;
+		// Translating a child changes the reference box and can move every sibling.
+		if (
+			current !== node &&
+			current.namespaceURI === NAMESPACE_SVG &&
+			(style.transformBox === 'fill-box' || style.transformBox === 'stroke-box') &&
+			(style.transform !== 'none' || style.rotate !== 'none' || style.scale !== 'none')
+		) {
+			return true;
+		}
 
 		current =
 			current.assignedSlot ??
