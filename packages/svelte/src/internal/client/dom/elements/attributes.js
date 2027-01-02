@@ -2,13 +2,18 @@
 /** @import { Blocker } from '../../reactivity/async.js' */
 import { DEV } from 'esm-env';
 import { hydrating, set_hydrating } from '../hydration.js';
-import { get_descriptors, get_prototype_of } from '../../../shared/utils.js';
+import { get_descriptor, get_descriptors, get_prototype_of } from '../../../shared/utils.js';
 import { create_event, delegate, delegated } from './events.js';
 import { add_form_reset_listener, autofocus } from './misc.js';
 import * as w from '../../warnings.js';
 import { ATTRIBUTES_CACHE, FORM_RESET_HANDLER, IS_XHTML } from '#client/constants';
 import { queue_micro_task } from '../task.js';
-import { is_capture_event, can_delegate_event, normalize_attribute } from '../../../../utils.js';
+import {
+	is_capture_event,
+	can_delegate_event,
+	is_non_reflected_boolean_attribute,
+	normalize_attribute
+} from '../../../../utils.js';
 import {
 	active_effect,
 	active_reaction,
@@ -28,6 +33,7 @@ import {
 	set_default_select_value,
 	set_selected
 } from './bindings/select.js';
+import { without_reactive_context } from './bindings/shared.js';
 import { flatten } from '../../reactivity/async.js';
 import {
 	has_attribute,
@@ -54,40 +60,45 @@ const INPUT_TAG = IS_XHTML ? 'input' : 'INPUT';
 const OPTION_TAG = IS_XHTML ? 'option' : 'OPTION';
 const SELECT_TAG = IS_XHTML ? 'select' : 'SELECT';
 
+/** @param {HTMLInputElement} input */
+function remove_input_value(input) {
+	var value = input.value;
+	var preserve_selection = /^(email|number|password|search|tel|text|url)$/.test(input.type);
+
+	// Mark text fields dirty first so removing the attribute doesn't clear the selection.
+	// Other inputs need the value restored afterwards, e.g. checkboxes reflect the
+	// attribute directly and range inputs may need to snap to a new step base.
+	// An incomplete number (e.g. '-') reads as '', which would erase it.
+	if (preserve_selection && (value || !input.validity.badInput)) input.value = value;
+	// Don't invalidate the cached `value` expression.
+	remove_attribute(input, 'value');
+	if (!preserve_selection) input.value = value;
+}
+
 /**
  * The value/checked attribute in the template actually corresponds to the defaultValue property, so we need
  * to remove it upon hydration to avoid a bug when someone resets the form value.
  * @param {HTMLInputElement} input
+ * @param {boolean} [value_only] Only clear a nullish `defaultValue`, leaving `checked` alone
  * @returns {void}
  */
-export function remove_input_defaults(input) {
+export function remove_input_defaults(input, value_only = false) {
 	if (!hydrating) return;
-
-	// we should be safe here from custom renderers as this only run during hydration
 
 	var already_removed = false;
 
-	// We try and remove the default attributes later, rather than sync during hydration.
-	// Doing it sync during hydration has a negative impact on performance, but deferring the
-	// work in an idle task alleviates this greatly. If a form reset event comes in before
-	// the idle callback, then we ensure the input defaults are cleared just before.
+	// During hydration, wait until bindings have compared the current value with
+	// the server-rendered default, but always clean up before a form reset.
 	var remove_defaults = () => {
 		if (already_removed) return;
 		already_removed = true;
 
-		if (has_attribute(input, 'value')) {
-			var value = input.value;
-			var preserve_selection = /^(email|number|password|search|tel|text|url)$/.test(input.type);
-
-			// Mark text fields dirty first so removing the attribute doesn't clear the selection.
-			// Other inputs need the value restored afterwards, e.g. checkboxes reflect the
-			// attribute directly and range inputs may need to snap to a new step base.
-			if (preserve_selection) input.value = value;
-			set_attribute(input, 'value', null);
-			if (!preserve_selection) input.value = value;
+		// A default may have been set since hydration.
+		if (has_attribute(input, 'value') && get_attributes(input).defaultValue == null) {
+			remove_input_value(input);
 		}
 
-		if (has_attribute(input, 'checked')) {
+		if (!value_only && has_attribute(input, 'checked')) {
 			var checked = input.checked;
 			set_attribute(input, 'checked', null);
 			input.checked = checked;
@@ -108,7 +119,7 @@ export function set_property(element, property, value) {
 	var attributes = get_attributes(element);
 
 	// Even `undefined` must be assigned on the first call, since DOM setters
-	// can coerce it to a different value (e.g. defaultValue becomes "undefined").
+	// can coerce it to a different value.
 	if (property in attributes && attributes[property] === value) return;
 	attributes[property] = value;
 
@@ -198,12 +209,46 @@ export function set_default_checked(element, checked) {
 }
 
 /**
- * Applies the default value property without influencing the current value property.
  * @param {HTMLInputElement | HTMLTextAreaElement} element
- * @param {string} value
+ * @param {any} value
+ * @param {boolean} [preserve] Whether to preserve a static value from the template
  */
-export function set_default_value(element, value) {
-	set_element_default_value(element, value);
+export function set_default_value(element, value, preserve = true) {
+	var attributes = get_attributes(element);
+	var previous = attributes.defaultValue;
+	value ??= null;
+	if (previous === value) return;
+	attributes.defaultValue = value;
+
+	if (value === null && previous === undefined) {
+		// An omitted default needs no write, except to clear the value from the
+		// template or server markup without changing the current value.
+		if (node_name(element) === INPUT_TAG && element.hasAttribute('value')) {
+			var input = /** @type {HTMLInputElement} */ (element);
+			if (hydrating) remove_input_defaults(input, true);
+			else remove_input_value(input);
+		} else if ((!hydrating || preserve) && element.defaultValue) {
+			// Don't remove children that <svelte:element> still needs to hydrate.
+			// Mark the textarea dirty before clearing its text to preserve the selection.
+			var current = element.value;
+			element.value = current;
+			element.defaultValue = '';
+		}
+		return;
+	}
+
+	// Restore the implicit 'on' value of checkboxes and radios.
+	if (value === null && !preserve && node_name(element) === INPUT_TAG) {
+		element.removeAttribute('value');
+		return;
+	}
+
+	if (preserve || (previous === null && element.hasAttribute('value'))) {
+		// A new default can arrive before hydration cleanup runs.
+		set_element_default_value(element, value ?? '');
+	} else {
+		element.defaultValue = value ?? '';
+	}
 }
 
 /**
@@ -214,6 +259,10 @@ export function set_default_value(element, value) {
  */
 export function set_attribute(element, attribute, value, skip_warning) {
 	var attributes = get_attributes(element);
+
+	if (is_non_reflected_boolean_attribute(attribute) && attributes[IS_HTML]) {
+		value = value || value === '' ? '' : null;
+	}
 
 	if (hydrating) {
 		attributes[attribute] = get_attribute(element, attribute);
@@ -296,10 +345,15 @@ export function set_custom_element_data(node, prop, value) {
 			// @ts-expect-error
 			node[prop] = value;
 		} else {
-			// We did getters etc checks already, stringify before passing to set_attribute
-			// to ensure it doesn't invoke the same logic again, and potentially populating
-			// the setters cache too early.
-			set_attribute(node, prop, value == null ? value : String(value));
+			var lower = prop.toLowerCase();
+			if (is_non_reflected_boolean_attribute(lower)) {
+				// Preserve the distinction between false (absent) and "false" (present).
+				prop = lower;
+			} else if (value != null) {
+				// Stringify to avoid populating the setters cache before the element has upgraded.
+				value = String(value);
+			}
+			set_attribute(node, prop, value);
 		}
 	} finally {
 		set_active_reaction(previous_reaction);
@@ -328,12 +382,6 @@ function set_attributes(
 	should_remove_defaults = false,
 	skip_warning = false
 ) {
-	if (hydrating && should_remove_defaults && node_name(element) === INPUT_TAG) {
-		if (!('defaultValue' in next || 'defaultChecked' in next)) {
-			remove_input_defaults(/** @type {HTMLInputElement} */ (element));
-		}
-	}
-
 	var attributes = get_attributes(element);
 
 	var is_custom_element = attributes[IS_CUSTOM_ELEMENT];
@@ -431,6 +479,18 @@ function set_attributes(
 				continue;
 			}
 
+			if (
+				key.length === 'defaultValue'.length &&
+				(preserve_attribute_case ? key : normalize_attribute(key)) === 'defaultValue' &&
+				!is_custom_element &&
+				!is_select_element &&
+				current_renderer == null
+			) {
+				current[key] = value;
+				set_default_value(/** @type {HTMLInputElement} */ (element), value, false);
+				continue;
+			}
+
 			var prev_value = current[key];
 
 			// Skip if value is unchanged, unless it's `undefined` and the element still has the attribute
@@ -488,7 +548,7 @@ function set_attributes(
 				set_attribute(element, key, value);
 			} else if (key === 'autofocus') {
 				if (current_renderer == null) {
-					autofocus(/** @type {HTMLElement} */ (element), Boolean(value));
+					autofocus(/** @type {HTMLElement} */ (element), value);
 				} else {
 					// In custom renderer mode, just set autofocus as a regular attribute
 					if (value) {
@@ -523,6 +583,22 @@ function set_attributes(
 				var name = key;
 				if (!preserve_attribute_case) {
 					name = normalize_attribute(name);
+
+					// Preserve the case of custom setters, but not inherited properties like tabIndex
+					if (
+						is_custom_element &&
+						name !== key &&
+						setters.has(key) &&
+						key !== key.toLowerCase() &&
+						has_custom_setter(element, key)
+					) {
+						without_reactive_context(() => {
+							// @ts-ignore
+							element[key] = value;
+						});
+						if (key in attributes) attributes[key] = UNINITIALIZED;
+						continue;
+					}
 				}
 
 				var is_default = name === 'defaultValue' || name === 'defaultChecked';
@@ -531,7 +607,7 @@ function set_attributes(
 				if (is_select_element && name === 'defaultValue') continue;
 
 				if (value == null && !is_custom_element && !is_default) {
-					attributes[key] = null;
+					attributes[name] = null;
 					if ((name === 'value' || name === 'checked') && current_renderer == null) {
 						// removing value/checked also removes defaultValue/defaultChecked — preserve
 						let input = /** @type {HTMLInputElement} */ (element);
@@ -550,6 +626,17 @@ function set_attributes(
 						}
 					} else {
 						remove_attribute(element, key);
+						// Removing the attribute doesn't reset these properties. Strings only set the attribute.
+						if (
+							prev_value != null &&
+							typeof prev_value !== 'string' &&
+							(name === 'muted' || name === 'indeterminate' || name === 'srcObject') &&
+							setters.has(name)
+						) {
+							// @ts-ignore
+							element[name] = null;
+						}
+
 						if (name === 'value') {
 							// @ts-ignore
 							element.__value = null;
@@ -576,6 +663,14 @@ function set_attributes(
 				} else if (current_renderer != null || typeof value !== 'function') {
 					set_attribute(element, name, value, skip_warning);
 				}
+			}
+		}
+
+		// Check the normalized default after processing the spread, so e.g. `defaultvalue`
+		// doesn't schedule a second cleanup during hydration.
+		if (hydrating && should_remove_defaults && node_name(element) === INPUT_TAG) {
+			if (!('defaultValue' in attributes || 'defaultChecked' in next)) {
+				remove_input_defaults(/** @type {HTMLInputElement} */ (element));
 			}
 		}
 
@@ -694,6 +789,20 @@ function get_attributes(element) {
 			[IS_HTML]: current_renderer == null && element.namespaceURI === NAMESPACE_HTML
 		}
 	);
+}
+
+/**
+ * @param {Element} element
+ * @param {string} key
+ */
+function has_custom_setter(element, key) {
+	var proto = element;
+	while (proto && proto !== HTMLElement.prototype) {
+		var descriptor = get_descriptor(proto, key);
+		if (descriptor) return !!descriptor.set;
+		proto = get_prototype_of(proto);
+	}
+	return false;
 }
 
 /** @type {Map<string, Set<string>>} */
