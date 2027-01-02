@@ -107,7 +107,8 @@ export default test({
 
 		// Inverting a child would shift a fill-box ancestor's transform origin.
 		const flipped = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-		flipped.style.cssText = 'transform: scaleY(-1); transform-box: fill-box; transform-origin: center';
+		flipped.style.cssText =
+			'transform: scaleY(-1); transform-box: fill-box; transform-origin: center';
 		svg.append(flipped);
 		rect.style.cssText = '';
 		rect.setAttribute('x', '10');
